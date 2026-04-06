@@ -33,3 +33,6 @@ button.active{background:var(--amber);color:#1f180f}
 .lamp.active{background:#c64031;color:#fff}
 dialog{background:#1f1d1a;color:var(--cream);border:1px solid #7a7565}
 @media (max-width:800px){.row{grid-template-columns:90px repeat(16,minmax(20px,1fr));}}
+
+.extControls{margin-top:.5rem}
+#extStatus{font-size:.72rem;color:#d6cfb8}

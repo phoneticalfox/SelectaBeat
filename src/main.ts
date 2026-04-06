@@ -12,6 +12,11 @@ if (!app) throw new Error('App element missing');
 let project: Project = createDefaultProject('Studio Program 1');
 let playheadStep = -1;
 let lastBounce: Blob | null = null;
+let lastBounceUrl: string | null = null;
+let lastBouncePlaybackUrl: string | null = null;
+let lastBounceAudio: HTMLAudioElement | null = null;
+let lastProjectExportUrl: string | null = null;
+let meterFillEls = new Map<string, HTMLDivElement>();
 const audio = new AudioEngine();
 
 audio.onStep = (s) => {
@@ -23,7 +28,10 @@ const template = `
 <div class="console">
   <header><h1>RCA SelectaBeat</h1><span>Hybrid Rhythm Workstation / Arrangement Console</span><button id="helpBtn">Help</button></header>
   <div class="zones">
-    <section><h2>1. INPUT MIXER</h2><div id="mixer"></div></section>
+    <section><h2>1. INPUT MIXER</h2><div id="mixer"></div>
+      <div class="controls extControls"><label>External In File <input id="extAudioFile" type="file" accept="audio/*"></label>
+      <button id="extPlay">Play Ext</button><button id="extStop">Stop Ext</button><button id="extReset">Rewind Ext</button><span id="extStatus">No file loaded</span></div>
+    </section>
     <section><h2>2. RHYTHM PROGRAMMER</h2>
       <div class="controls"><label>Tempo <input id="tempo" type="range" min="60" max="180" /></label><span id="tempoV"></span>
       <label>Swing <input id="swing" type="range" min="0" max="0.35" step="0.01"/></label><span id="swingV"></span>
@@ -52,11 +60,25 @@ const template = `
     </section>
     <section><h2>LIBRARY Cassette Banks</h2><div id="libraries"></div></section>
   </div>
-  <dialog id="help"><p>Transport: Space Play/Stop, S Stop, W Write, R Reset, F Variation toggle. In write mode, click steps to program while playing.</p><button id="closeHelp">Close</button></dialog>
+  <dialog id="help"><p>Transport: Space Play/Stop, S Stop, W Write, R Reset, F Variation toggle. Write mode arms step entry for all lanes (including Accent). Library Audition previews full preset rhythm content without overwriting your project.</p><button id="closeHelp">Close</button></dialog>
 </div>`;
 app.innerHTML = template;
 
 const q = <T extends Element>(sel: string) => document.querySelector<T>(sel)!;
+
+const updateTransportUI = () => {
+  const playing = audio.isPlaying;
+  q('#syncLamp').classList.toggle('active', playing);
+  q<HTMLButtonElement>('#playBtn').classList.toggle('active', playing);
+  q<HTMLButtonElement>('#playBtn').textContent = playing ? 'Stop [Space]' : 'Play [Space]';
+};
+
+const updateExtStatus = (status?: string) => {
+  const fallback = audio.getExternalDuration() > 0
+    ? `Ext loaded (${audio.getExternalDuration().toFixed(1)}s)${audio.isExternalPlaying ? ' • Playing' : ''}`
+    : 'No file loaded';
+  q('#extStatus').textContent = status ?? fallback;
+};
 
 const renderStepGrid = () => {
   const grid = q<HTMLDivElement>('#stepGrid');
@@ -72,7 +94,7 @@ const renderStepGrid = () => {
       b.ariaLabel = `${VOICE_LABELS[voice]} step ${i + 1}`;
       b.textContent = String(i + 1);
       b.onclick = () => {
-        if (voice === 'accent' || !project.isWriteEnabled) return;
+        if (!project.isWriteEnabled) return;
         steps[voice][i] = !steps[voice][i];
         renderStepGrid();
       };
@@ -89,6 +111,7 @@ const renderStepGrid = () => {
 
 const renderMixer = () => {
   const mixer = q<HTMLDivElement>('#mixer');
+  meterFillEls = new Map<string, HTMLDivElement>();
   mixer.innerHTML = '';
   project.mixer.forEach((ch) => {
     const strip = document.createElement('div'); strip.className = 'strip';
@@ -98,8 +121,10 @@ const renderMixer = () => {
       <label>Tone <input data-id="${ch.id}" data-k="tone" type="range" min="-1" max="1" step="0.01" value="${ch.tone}"></label>
       <button data-id="${ch.id}" data-k="mute">${ch.mute ? 'Unmute' : 'Mute'}</button>
       <button data-id="${ch.id}" data-k="solo">${ch.solo ? 'Unsolo' : 'Solo'}</button>
-      <div class="meter"><div style="height:${ch.meter * 100}%"></div></div>`;
+      <div class="meter"><div data-meter="${ch.id}" style="height:${ch.meter * 100}%"></div></div>`;
     mixer.appendChild(strip);
+    const meterDiv = strip.querySelector<HTMLDivElement>(`[data-meter="${ch.id}"]`);
+    if (meterDiv) meterFillEls.set(ch.id, meterDiv);
   });
 
   mixer.querySelectorAll<HTMLInputElement>('input').forEach((input) => {
@@ -141,6 +166,8 @@ const refreshUI = () => {
 
   renderStepGrid();
   renderMixer();
+  updateTransportUI();
+  updateExtStatus();
 };
 
 const renderProjects = async () => {
@@ -164,6 +191,21 @@ const renderProjects = async () => {
   });
 };
 
+const buildPresetAuditionProject = (presetId: string, bankId: string): Project | null => {
+  const bank = LIBRARIES.find((x) => x.id === bankId);
+  const preset = bank?.presets.find((x) => x.id === presetId);
+  if (!preset) return null;
+  const auditionProject = createDefaultProject(`${preset.name} Audition`);
+  auditionProject.tempo = preset.tempo;
+  auditionProject.swing = preset.swing;
+  auditionProject.chainMode = true;
+  auditionProject.chain = preset.chain.length ? [...preset.chain] : [0];
+  preset.patterns.forEach((p, i) => {
+    if (i < auditionProject.patterns.length) Object.assign(auditionProject.patterns[i], structuredClone(p));
+  });
+  return auditionProject;
+};
+
 const renderLibraries = () => {
   q<HTMLDivElement>('#libraries').innerHTML = LIBRARIES.map((bank) => `<details><summary>${bank.name}</summary>
     ${bank.presets.map((preset) => `<div class="libItem"><span>${preset.name}</span><button data-bank="${bank.id}" data-pre="${preset.id}" data-act="aud">Audition</button><button data-bank="${bank.id}" data-pre="${preset.id}" data-act="load">Load</button></div>`).join('')}
@@ -173,22 +215,32 @@ const renderLibraries = () => {
       const bank = LIBRARIES.find((x) => x.id === b.dataset.bank)!;
       const preset = bank.presets.find((x) => x.id === b.dataset.pre)!;
       if (b.dataset.act === 'aud') {
+        const auditionProject = buildPresetAuditionProject(preset.id, bank.id);
+        if (!auditionProject) return;
+        const chainPatterns = auditionProject.chain.slice(0, 2);
+        const previewSeconds = chainPatterns.reduce((acc, pIdx) => {
+          const p = auditionProject.patterns[pIdx] ?? auditionProject.patterns[0];
+          const stepDur = (60 / auditionProject.tempo) / 4;
+          let patternSeconds = 0;
+          for (let s = 0; s < p.length; s += 1) patternSeconds += stepDur + (s % 2 === 1 ? auditionProject.swing * stepDur * 0.5 : 0);
+          return acc + patternSeconds;
+        }, 0);
         await audio.ensureStarted();
-        preset.patterns[0]?.variations?.A.steps.kick.forEach((hit, step) => { if (hit) audio.triggerVoice('kick', 0.85, audioCtxTime(step, preset.tempo)); });
+        audio.setProjectMix(project);
+        audio.startAudition(auditionProject, Math.max(1.2, previewSeconds));
+        updateTransportUI();
       } else {
         project.tempo = preset.tempo;
         project.swing = preset.swing;
         preset.patterns.forEach((p, i) => {
-          if (i < project.patterns.length) Object.assign(project.patterns[i], p);
+          if (i < project.patterns.length) Object.assign(project.patterns[i], structuredClone(p));
         });
-        project.chain = preset.chain;
+        project.chain = [...preset.chain];
         refreshUI();
       }
     };
   });
 };
-
-const audioCtxTime = (step: number, tempo: number) => (60 / tempo) / 4 * step + 0.03 + (step % 2 ? project.swing * ((60 / tempo) / 4) * 0.5 : 0);
 
 const setupEvents = () => {
   q<HTMLInputElement>('#tempo').oninput = (e) => { project.tempo = Number((e.target as HTMLInputElement).value); refreshUI(); };
@@ -212,11 +264,19 @@ const setupEvents = () => {
   q('#playBtn').addEventListener('click', async () => {
     await audio.ensureStarted();
     audio.setProjectMix(project);
-    if (!audio.isPlaying) audio.play(project); else audio.stop();
-    q('#syncLamp').classList.toggle('active', audio.isPlaying);
+    if (!audio.isPlaying) audio.play(project);
+    else audio.stop();
+    updateTransportUI();
   });
-  q('#stopBtn').addEventListener('click', () => { audio.stop(); q('#syncLamp').classList.remove('active'); });
-  q('#resetBtn').addEventListener('click', () => { playheadStep = -1; audio.stop(); refreshUI(); });
+  q('#stopBtn').addEventListener('click', () => { audio.stop(); audio.stopAudition(); updateTransportUI(); });
+  q('#resetBtn').addEventListener('click', () => {
+    playheadStep = -1;
+    audio.stop();
+    audio.stopAudition();
+    audio.resetExternalAudio();
+    updateExtStatus();
+    refreshUI();
+  });
   q('#fillBtn').addEventListener('click', () => { project.variation = project.variation === 'A' ? 'B' : 'A'; refreshUI(); });
 
   q('#saveProject').addEventListener('click', async () => { project.name = q<HTMLInputElement>('#projectName').value || project.name; await saveProject(project); renderProjects(); });
@@ -224,12 +284,18 @@ const setupEvents = () => {
   q('#applyChain').addEventListener('click', () => {
     project.chain = q<HTMLInputElement>('#chainInput').value.split(',').map((n) => Math.max(0, Math.min(15, Number(n.trim()) - 1))).filter((n) => Number.isFinite(n));
     if (project.chain.length === 0) project.chain = [project.activePattern];
+    refreshUI();
   });
   q<HTMLInputElement>('#chainMode').addEventListener('input', (e) => { project.chainMode = (e.target as HTMLInputElement).checked; });
 
   q('#exportProject').addEventListener('click', () => {
+    if (lastProjectExportUrl) URL.revokeObjectURL(lastProjectExportUrl);
     const blob = new Blob([JSON.stringify(project, null, 2)], { type: 'application/json' });
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `${project.name}.json`; a.click();
+    const a = document.createElement('a');
+    lastProjectExportUrl = URL.createObjectURL(blob);
+    a.href = lastProjectExportUrl;
+    a.download = `${project.name}.json`;
+    a.click();
   });
   q<HTMLInputElement>('#importProject').addEventListener('change', async (e) => {
     const file = (e.target as HTMLInputElement).files?.[0]; if (!file) return;
@@ -239,17 +305,54 @@ const setupEvents = () => {
 
   q('#bounceBtn').addEventListener('click', async () => {
     lastBounce = await renderProjectWav(project);
-    q<HTMLAnchorElement>('#downloadBounce').href = URL.createObjectURL(lastBounce);
-    q<HTMLAnchorElement>('#downloadBounce').textContent = 'Download Ready';
+    if (lastBounceUrl) URL.revokeObjectURL(lastBounceUrl);
+    lastBounceUrl = URL.createObjectURL(lastBounce);
+    const download = q<HTMLAnchorElement>('#downloadBounce');
+    download.href = lastBounceUrl;
+    download.textContent = 'Download Ready';
   });
   q('#playBounce').addEventListener('click', async () => {
     if (!lastBounce) return;
-    const aud = new Audio(URL.createObjectURL(lastBounce));
-    await aud.play();
+    if (lastBounceAudio) {
+      lastBounceAudio.pause();
+      lastBounceAudio.src = '';
+      lastBounceAudio = null;
+    }
+    if (lastBouncePlaybackUrl) URL.revokeObjectURL(lastBouncePlaybackUrl);
+    lastBouncePlaybackUrl = URL.createObjectURL(lastBounce);
+    lastBounceAudio = new Audio(lastBouncePlaybackUrl);
+    lastBounceAudio.onended = () => {
+      if (lastBouncePlaybackUrl) URL.revokeObjectURL(lastBouncePlaybackUrl);
+      lastBouncePlaybackUrl = null;
+      lastBounceAudio = null;
+    };
+    await lastBounceAudio.play();
   });
 
   q<HTMLInputElement>('#masterVol').oninput = (e) => { project.masterVolume = Number((e.target as HTMLInputElement).value); audio.setProjectMix(project); };
   q<HTMLInputElement>('#monitorVol').oninput = (e) => { project.settings.monitorLevel = Number((e.target as HTMLInputElement).value); audio.setProjectMix(project); };
+
+  q<HTMLInputElement>('#extAudioFile').addEventListener('change', async (e) => {
+    const file = (e.target as HTMLInputElement).files?.[0];
+    if (!file) return;
+    await audio.ensureStarted();
+    await audio.loadExternalBuffer(file);
+    updateExtStatus(`Ext loaded (${audio.getExternalDuration().toFixed(1)}s)`);
+  });
+  q('#extPlay').addEventListener('click', async () => {
+    if (audio.getExternalDuration() <= 0) return;
+    await audio.ensureStarted();
+    audio.playExternalAudio();
+    updateExtStatus();
+  });
+  q('#extStop').addEventListener('click', () => {
+    audio.stopExternalAudio();
+    updateExtStatus();
+  });
+  q('#extReset').addEventListener('click', () => {
+    audio.resetExternalAudio();
+    updateExtStatus();
+  });
 
   q('#helpBtn').addEventListener('click', () => q<HTMLDialogElement>('#help').showModal());
   q('#closeHelp').addEventListener('click', () => q<HTMLDialogElement>('#help').close());
@@ -276,10 +379,14 @@ const setupEvents = () => {
 
   setInterval(() => {
     const meters = audio.getMeters();
-    project.mixer.forEach((ch) => { ch.meter = meters[ch.id] ?? 0; });
+    project.mixer.forEach((ch) => {
+      ch.meter = meters[ch.id] ?? 0;
+      const meterEl = meterFillEls.get(ch.id);
+      if (meterEl) meterEl.style.height = `${ch.meter * 100}%`;
+    });
     const vu = (meters.low + meters.snare + meters.hats + meters.perc) / 4;
     q<HTMLDivElement>('#masterVu').style.width = `${Math.round(vu * 100)}%`;
-    renderMixer();
+    updateExtStatus();
   }, 140);
 };
 

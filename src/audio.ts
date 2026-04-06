@@ -28,7 +28,23 @@ export class AudioEngine {
   private nextNoteTime = 0;
   private timer: number | undefined;
   private chainPosition = 0;
+  private pendingStepEvents = new Set<number>();
+
+  private auditionTimer: number | undefined;
+  private auditionStopTimer: number | undefined;
+  private auditionPlayhead = 0;
+  private auditionChainPosition = 0;
+  private auditionNextNoteTime = 0;
+  private auditionToken = 0;
+
+  private extBuffer: AudioBuffer | null = null;
+  private extSource: AudioBufferSourceNode | null = null;
+  private extStartedAt = 0;
+  private extOffset = 0;
+
   public isPlaying = false;
+  public isAuditioning = false;
+  public isExternalPlaying = false;
   public onStep?: (step: number) => void;
 
   constructor() {
@@ -79,6 +95,52 @@ export class AudioEngine {
       for (let i = 0; i < arr.length; i += 1) sum += arr[i] * arr[i];
       return [id, Math.min(1, Math.sqrt(sum / arr.length) * 2.2)];
     }));
+  }
+
+  async loadExternalBuffer(file: File): Promise<void> {
+    const data = await file.arrayBuffer();
+    this.extBuffer = await this.ctx.decodeAudioData(data.slice(0));
+    this.stopExternalAudio();
+    this.extOffset = 0;
+  }
+
+  getExternalDuration(): number {
+    return this.extBuffer?.duration ?? 0;
+  }
+
+  playExternalAudio(): void {
+    if (!this.extBuffer) return;
+    this.stopExternalAudio();
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.extBuffer;
+    src.connect(this.busNodes.ext.input);
+    this.extSource = src;
+    this.extStartedAt = this.ctx.currentTime;
+    src.start(0, this.extOffset);
+    this.isExternalPlaying = true;
+    src.onended = () => {
+      if (this.extSource === src) {
+        this.extSource = null;
+        this.extOffset = 0;
+        this.isExternalPlaying = false;
+      }
+    };
+  }
+
+  stopExternalAudio(): void {
+    if (this.extSource) {
+      this.extSource.onended = null;
+      this.extOffset += this.ctx.currentTime - this.extStartedAt;
+      this.extSource.stop();
+      this.extSource.disconnect();
+      this.extSource = null;
+    }
+    this.isExternalPlaying = false;
+  }
+
+  resetExternalAudio(): void {
+    this.stopExternalAudio();
+    this.extOffset = 0;
   }
 
   triggerVoice(voice: Voice, velocity: number, time = this.ctx.currentTime): void {
@@ -147,6 +209,7 @@ export class AudioEngine {
   }
 
   play(project: Project): void {
+    this.stopAudition();
     this.isPlaying = true;
     this.nextNoteTime = this.ctx.currentTime + 0.03;
     this.playhead = 0;
@@ -158,29 +221,72 @@ export class AudioEngine {
   stop(): void {
     this.isPlaying = false;
     if (this.timer) window.clearInterval(this.timer);
+    this.timer = undefined;
+    this.clearPendingStepEvents();
     this.onStep?.(-1);
   }
 
-  private scheduler(project: Project): void {
-    while (this.nextNoteTime < this.ctx.currentTime + 0.12) {
-      this.scheduleStep(project, this.playhead, this.nextNoteTime);
+  startAudition(project: Project, stopAfterSeconds: number): void {
+    this.stop();
+    this.stopAudition();
+    this.isAuditioning = true;
+    this.auditionToken += 1;
+    const token = this.auditionToken;
+    this.auditionPlayhead = 0;
+    this.auditionChainPosition = 0;
+    this.auditionNextNoteTime = this.ctx.currentTime + 0.03;
+    this.scheduler(project, false, true, token);
+    this.auditionTimer = window.setInterval(() => this.scheduler(project, false, true, token), 25);
+    this.auditionStopTimer = window.setTimeout(() => {
+      if (token !== this.auditionToken) return;
+      this.stopAudition();
+    }, stopAfterSeconds * 1000 + 120);
+  }
+
+  stopAudition(): void {
+    this.isAuditioning = false;
+    this.auditionToken += 1;
+    if (this.auditionTimer) window.clearInterval(this.auditionTimer);
+    this.auditionTimer = undefined;
+    if (this.auditionStopTimer) window.clearTimeout(this.auditionStopTimer);
+    this.auditionStopTimer = undefined;
+  }
+
+  private scheduler(project: Project, emitStep = true, isAudition = false, token?: number): void {
+    const lookAhead = this.ctx.currentTime + 0.12;
+    while ((isAudition ? this.auditionNextNoteTime : this.nextNoteTime) < lookAhead) {
+      if (isAudition && token !== this.auditionToken) return;
+      const step = isAudition ? this.auditionPlayhead : this.playhead;
+      const noteTime = isAudition ? this.auditionNextNoteTime : this.nextNoteTime;
+      const chainPosition = isAudition ? this.auditionChainPosition : this.chainPosition;
+      this.scheduleStep(project, step, chainPosition, noteTime, emitStep);
+
       const stepDur = (60 / project.tempo) / 4;
-      const swingOffset = this.playhead % 2 === 1 ? project.swing * stepDur * 0.5 : 0;
-      this.nextNoteTime += stepDur + swingOffset;
-      this.playhead += 1;
-      const patternIndex = project.chainMode ? project.chain[this.chainPosition] ?? project.activePattern : project.activePattern;
+      const swingOffset = step % 2 === 1 ? project.swing * stepDur * 0.5 : 0;
+      if (isAudition) {
+        this.auditionNextNoteTime += stepDur + swingOffset;
+        this.auditionPlayhead += 1;
+      } else {
+        this.nextNoteTime += stepDur + swingOffset;
+        this.playhead += 1;
+      }
+
+      const patternIndex = project.chainMode ? project.chain[chainPosition] ?? project.activePattern : project.activePattern;
       const len = project.patterns[patternIndex].length;
-      if (this.playhead >= len) {
-        this.playhead = 0;
+      const updatedStep = isAudition ? this.auditionPlayhead : this.playhead;
+      if (updatedStep >= len) {
+        if (isAudition) this.auditionPlayhead = 0;
+        else this.playhead = 0;
         if (project.chainMode) {
-          this.chainPosition = (this.chainPosition + 1) % Math.max(1, project.chain.length);
+          if (isAudition) this.auditionChainPosition = (this.auditionChainPosition + 1) % Math.max(1, project.chain.length);
+          else this.chainPosition = (this.chainPosition + 1) % Math.max(1, project.chain.length);
         }
       }
     }
   }
 
-  private scheduleStep(project: Project, step: number, time: number): void {
-    const patternIndex = project.chainMode ? project.chain[this.chainPosition] ?? project.activePattern : project.activePattern;
+  private scheduleStep(project: Project, step: number, chainPosition: number, time: number, emitStep: boolean): void {
+    const patternIndex = project.chainMode ? project.chain[chainPosition] ?? project.activePattern : project.activePattern;
     const pattern = project.patterns[patternIndex];
     if (pattern.muteSteps[step]) return;
     const variation = pattern.variations[project.variation];
@@ -189,7 +295,19 @@ export class AudioEngine {
       if (voice === 'accent') return;
       if (variation.steps[voice][step]) this.triggerVoice(voice, accented ? 1 : 0.72, time);
     });
-    const delay = Math.max(0, time - this.ctx.currentTime);
-    window.setTimeout(() => this.onStep?.(step), delay * 1000);
+
+    if (emitStep) {
+      const delay = Math.max(0, time - this.ctx.currentTime);
+      const timeout = window.setTimeout(() => {
+        this.pendingStepEvents.delete(timeout);
+        this.onStep?.(step);
+      }, delay * 1000);
+      this.pendingStepEvents.add(timeout);
+    }
+  }
+
+  private clearPendingStepEvents(): void {
+    this.pendingStepEvents.forEach((id) => window.clearTimeout(id));
+    this.pendingStepEvents.clear();
   }
 }

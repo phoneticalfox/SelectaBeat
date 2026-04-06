@@ -1,22 +1,33 @@
 # RCA SelectaBeat
 
-RCA SelectaBeat is a static, browser-only, late-1970s-inspired rhythm workstation and arrangement console. It combines:
+RCA SelectaBeat is a static, browser-only, late-1970s-inspired rhythm workstation and arrangement console.
 
-- 16-step drum programming (8 voices)
-- A/B variations, step mute, tempo/swing, and pattern length controls
-- 16 pattern slots and chain-based song arrangement
-- Program cassette metaphor for local project save/load using IndexedDB
-- Library cassette banks with factory starter presets
-- Compact mixer strips (level, pan, tone, mute, solo) + master/monitor output controls
-- Sync deck with in-app bounce playback and WAV export
-- Transport controls + keyboard shortcuts + live audition pads
+## What it does
+
+- 16-step programming across 8 lanes (including programmable **Accent**)
+- A/B variations, per-pattern length, step mutes, tempo, and swing
+- 16 pattern slots and chain playback arrangement
+- Library cassette banks with **real preset audition** (full rhythm preview, no project overwrite)
+- Mixer buses for low/snare/hats/perc plus a working **External In** bus
+- Local project save/load (IndexedDB), JSON import/export
+- Browser-side WAV bounce + bounce playback/download
+
+## External In (browser-only)
+
+Use the controls under **INPUT MIXER**:
+
+1. Load a local audio file (`audio/*`)
+2. Play/Stop/Rewind it
+3. Mix it via the existing **External In** strip (level/pan/tone/mute/solo)
+
+No backend or uploads are used.
 
 ## Stack
 
-- **Vite + TypeScript** (static front-end build)
-- **Web Audio API** for synthesis, sequencing playback, and metering
-- **IndexedDB** for local project persistence
-- **OfflineAudioContext** for WAV rough-mix rendering/export
+- Vite + TypeScript
+- Web Audio API (live synthesis, sequencing, external file playback, meters)
+- IndexedDB (local persistence)
+- OfflineAudioContext (WAV rendering)
 
 ## Run locally
 
@@ -32,43 +43,3 @@ npm run build
 ```
 
 Vite emits static files to `dist/` suitable for static hosting.
-
-## Project storage model
-
-Projects are saved in browser IndexedDB database `rca-selectabeat-db`, store `projects`.
-Each saved project includes:
-
-- Pattern data (all 16 patterns)
-- Variation data (A/B)
-- Song chain + chain mode state
-- Tempo/swing/master/monitor controls
-- Mixer channel state (level/pan/tone/mute/solo)
-- Global settings and metadata
-
-Also supported:
-
-- Export full project as JSON file
-- Import project JSON file back into app state
-
-## Factory libraries (LIBRARY cassette)
-
-Seeded preset banks:
-
-- Rock
-- Disco
-- Latin
-- March
-- Educational
-- Commercial Cues
-
-Each bank contains starter rhythm content that can be auditioned and loaded into the current project.
-
-## Bounce/export
-
-Sync Deck provides:
-
-- `Bounce Song to WAV` — renders the current arrangement to stereo WAV in-browser
-- `Play Last Bounce` — auditions rendered result in-app
-- `Download Ready` link once bounce exists
-
-No backend services are used.

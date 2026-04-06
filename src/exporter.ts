@@ -41,9 +41,30 @@ const trigger = (ctx: OfflineAudioContext, noise: AudioBuffer, voice: Voice, vel
   }
 };
 
+const getArrangementPatternIndexes = (project: Project): number[] => {
+  if (project.chainMode) {
+    return project.chain.length ? project.chain : [project.activePattern];
+  }
+  return [project.activePattern];
+};
+
+const arrangementDurationSeconds = (project: Project): number => {
+  const stepDur = (60 / project.tempo) / 4;
+  const patterns = getArrangementPatternIndexes(project);
+  let total = 0;
+  patterns.forEach((patternIndex) => {
+    const length = Math.max(1, project.patterns[patternIndex]?.length ?? 16);
+    for (let step = 0; step < length; step += 1) {
+      total += stepDur + (step % 2 === 1 ? project.swing * stepDur * 0.5 : 0);
+    }
+  });
+  return total;
+};
+
 export const renderProjectWav = async (project: Project): Promise<Blob> => {
-  const bars = Math.max(1, project.chain.length);
-  const seconds = ((60 / project.tempo) / 4) * 16 * bars + 1;
+  const renderTailSeconds = 0.6;
+  const prerollSeconds = 0.05;
+  const seconds = arrangementDurationSeconds(project) + prerollSeconds + renderTailSeconds;
   const ctx = new OfflineAudioContext(2, Math.ceil(44100 * seconds), 44100);
   const master = ctx.createGain();
   master.gain.value = project.masterVolume * project.settings.monitorLevel;
@@ -55,22 +76,25 @@ export const renderProjectWav = async (project: Project): Promise<Blob> => {
   });
 
   const noise = createNoise(ctx);
-  let t = 0.05;
+  let t = prerollSeconds;
   const stepDur = (60 / project.tempo) / 4;
-  for (let p = 0; p < bars; p += 1) {
-    const pIdx = project.chain[p] ?? project.activePattern;
-    const pat = project.patterns[pIdx];
+  const patternIndexes = getArrangementPatternIndexes(project);
+
+  patternIndexes.forEach((patternIndex) => {
+    const pat = project.patterns[patternIndex] ?? project.patterns[project.activePattern];
+    const variation = pat.variations[project.variation].steps;
     for (let s = 0; s < pat.length; s += 1) {
+      const swingOffset = s % 2 === 1 ? project.swing * stepDur * 0.5 : 0;
+      const stepTime = t + swingOffset;
       if (!pat.muteSteps[s]) {
-        const steps = pat.variations[project.variation].steps;
-        const accent = steps.accent[s];
+        const accent = variation.accent[s];
         voiceOrder.forEach((v) => {
-          if (steps[v][s]) trigger(ctx, noise, v, accent ? 1 : 0.72, buses[busOf(v)], t + (s % 2 ? project.swing * stepDur * 0.5 : 0));
+          if (variation[v][s]) trigger(ctx, noise, v, accent ? 1 : 0.72, buses[busOf(v)], stepTime);
         });
       }
-      t += stepDur;
+      t += stepDur + swingOffset;
     }
-  }
+  });
 
   const rendered = await ctx.startRendering();
   const wav = encodeWAV(rendered);
